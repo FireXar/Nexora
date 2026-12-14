@@ -76,27 +76,32 @@ svc_dot() {
 }
 
 # ----------------------------------------------------------
-# Resumen adaptable de protocolos según el ancho de pantalla
+# Protocolos activos/instalados con consulta única de puertos
 # ----------------------------------------------------------
+DASH_SOCKETS=""
+
+dash_refresh_sockets() {
+    DASH_SOCKETS=$(ss -H -lntup 2>/dev/null | awk '
+        {
+            addr = $5
+            sub(/^.*:/, "", addr)
+            if (addr ~ /^[0-9]+$/) print $1 ":" addr
+        }' | sort -u)
+}
+
 dash_is_listening() {
     local port="$1" proto="$2"
     [[ "$port" =~ ^[0-9]{1,5}$ ]] || return 1
     (( port >= 1 && port <= 65535 )) || return 1
-    ss -H -lntup 2>/dev/null | awk -v p="$port" -v pr="$proto" '
-        $1 == pr { a=$5; sub(/^.*:/,"",a); if (a == p) found=1 }
-        END { exit !found }'
+    grep -Fxq "${proto}:${port}" <<< "$DASH_SOCKETS"
 }
 
 dash_format_protocol() {
     local label="$1" installed="$2" ports="$3" proto="$4"
-    local p shown="" listening=0 plain_txt rendered
+    local p shown="" listening=0 plain_txt rendered state=0
 
-    if [[ "$installed" != 1 ]]; then
-        plain_txt="– $label"
-        rendered="${DIM}– ${label}${W}"
-        printf '%s|%s\n' "${#plain_txt}" "$rendered"
-        return
-    fi
+    # Omitir protocolos no instalados para mantener el panel limpio
+    [[ "$installed" == 1 ]] || return
 
     for p in $ports; do
         [[ "$p" =~ ^[0-9]{1,5}$ ]] || continue
@@ -109,14 +114,16 @@ dash_format_protocol() {
     fi
 
     if (( listening > 0 )); then
+        state=1
         plain_txt="● $label $shown"
         rendered="${G}● ${label}${W} ${C}${shown}${W}"
     else
+        state=2
         plain_txt="● $label $shown"
         rendered="${R}● ${label}${W} ${R}${shown}${W}"
     fi
 
-    printf '%s|%s\n' "${#plain_txt}" "$rendered"
+    printf '%s|%s|%s\n' "$state" "${#plain_txt}" "$rendered"
 }
 
 dash_unit_file() { [[ -f "/etc/systemd/system/$1.service" || -f "/lib/systemd/system/$1.service" || -f "/usr/lib/systemd/system/$1.service" ]]; }
@@ -170,30 +177,48 @@ dash_hysteria_ports() { declare -F hysteria_port >/dev/null && hysteria_port | g
 dash_zivpn_ports() { declare -F zivpn_port >/dev/null && zivpn_port | grep -E '^[0-9]{1,5}$'; }
 
 dash_render_protocols() {
-    local max_w w line_out="" line_len=0 sep_len=3 entry item_len item_html
+    local max_w w line_out="" line_len=0 sep_len=3 entry rest item_len item_html
     w=$(ui_width)
     max_w=$(( w - 2 ))
     (( max_w < 24 )) && max_w=24
 
-    local -a entries=()
-    entries+=("$(dash_format_protocol SSH "$(command -v sshd >/dev/null 2>&1 && echo 1)" "$(dash_ssh_ports)" tcp)")
-    entries+=("$(dash_format_protocol DROPBEAR "$(dash_unit_file dropbear && echo 1)" "$(dash_dropbear_ports)" tcp)")
-    entries+=("$(dash_format_protocol SSL "$(dash_unit_file stunnel4 && echo 1)" "$(dash_ssl_ports)" tcp)")
-    entries+=("$(dash_format_protocol WS "$(declare -F sp_any_exists >/dev/null && sp_any_exists && echo 1)" "$(dash_ws_ports)" tcp)")
-    entries+=("$(dash_format_protocol XRAY "$(declare -F xray_installed >/dev/null && xray_installed && echo 1)" "$(dash_xray_ports)" tcp)")
-    entries+=("$(dash_format_protocol BADVPN "$(declare -F badvpn_units >/dev/null && [[ -n "$(badvpn_units)" ]] && echo 1)" "$(dash_badvpn_ports)" udp)")
-    entries+=("$(dash_format_protocol HCR "$(declare -F hcr_installed >/dev/null && hcr_installed && echo 1)" "$(dash_hcr_ports)" tcp)")
-    entries+=("$(dash_format_protocol BHTTP "$(declare -F bh_installed >/dev/null && bh_installed && [[ -f "$BH_UNIT" ]] && echo 1)" "$(dash_bhttp_ports)" tcp)")
-    entries+=("$(dash_format_protocol SLOWDNS "$(declare -F sd_exists >/dev/null && sd_exists && echo 1)" "$(dash_slowdns_ports)" udp)")
-    entries+=("$(dash_format_protocol SQUID "$(dash_unit_file squid && echo 1)" "$(dash_squid_ports)" tcp)")
-    entries+=("$(dash_format_protocol UDP-CUSTOM "$(dash_unit_file "${APP_ID}-udp-custom" && echo 1)" "$(dash_udp_custom_ports)" udp)")
-    entries+=("$(dash_format_protocol HYSTERIA "$(dash_unit_file "${APP_ID}-udp-hysteria" && echo 1)" "$(dash_hysteria_ports)" udp)")
-    entries+=("$(dash_format_protocol ZIVPN "$(dash_unit_file "${APP_ID}-udp-zivpn" && echo 1)" "$(dash_zivpn_ports)" udp)")
-    entries+=("$(dash_format_protocol CHECKUSER "$(dash_unit_file "${APP_ID}-checkuser" && echo 1)" "$(dash_checkuser_ports)" tcp)")
+    dash_refresh_sockets
 
-    for entry in "${entries[@]}"; do
-        item_len="${entry%%|*}"
-        item_html="${entry#*|}"
+    local -a raw_entries=() active_entries=() down_entries=() ordered=()
+    raw_entries+=("$(dash_format_protocol SSH "$(command -v sshd >/dev/null 2>&1 && echo 1)" "$(dash_ssh_ports)" tcp)")
+    raw_entries+=("$(dash_format_protocol DROPBEAR "$(dash_unit_file dropbear && echo 1)" "$(dash_dropbear_ports)" tcp)")
+    raw_entries+=("$(dash_format_protocol SSL "$(dash_unit_file stunnel4 && echo 1)" "$(dash_ssl_ports)" tcp)")
+    raw_entries+=("$(dash_format_protocol WS "$(declare -F sp_any_exists >/dev/null && sp_any_exists && echo 1)" "$(dash_ws_ports)" tcp)")
+    raw_entries+=("$(dash_format_protocol XRAY "$(declare -F xray_installed >/dev/null && xray_installed && echo 1)" "$(dash_xray_ports)" tcp)")
+    raw_entries+=("$(dash_format_protocol BADVPN "$(declare -F badvpn_units >/dev/null && [[ -n "$(badvpn_units)" ]] && echo 1)" "$(dash_badvpn_ports)" udp)")
+    raw_entries+=("$(dash_format_protocol HCR "$(declare -F hcr_installed >/dev/null && hcr_installed && echo 1)" "$(dash_hcr_ports)" tcp)")
+    raw_entries+=("$(dash_format_protocol BHTTP "$(declare -F bh_installed >/dev/null && bh_installed && [[ -f "$BH_UNIT" ]] && echo 1)" "$(dash_bhttp_ports)" tcp)")
+    raw_entries+=("$(dash_format_protocol SLOWDNS "$(declare -F sd_exists >/dev/null && sd_exists && echo 1)" "$(dash_slowdns_ports)" udp)")
+    raw_entries+=("$(dash_format_protocol SQUID "$(dash_unit_file squid && echo 1)" "$(dash_squid_ports)" tcp)")
+    raw_entries+=("$(dash_format_protocol UDP-CUSTOM "$(dash_unit_file "${APP_ID}-udp-custom" && echo 1)" "$(dash_udp_custom_ports)" udp)")
+    raw_entries+=("$(dash_format_protocol HYSTERIA "$(dash_unit_file "${APP_ID}-udp-hysteria" && echo 1)" "$(dash_hysteria_ports)" udp)")
+    raw_entries+=("$(dash_format_protocol ZIVPN "$(dash_unit_file "${APP_ID}-udp-zivpn" && echo 1)" "$(dash_zivpn_ports)" udp)")
+    raw_entries+=("$(dash_format_protocol CHECKUSER "$(dash_unit_file "${APP_ID}-checkuser" && echo 1)" "$(dash_checkuser_ports)" tcp)")
+
+    # Mostrar primero los activos en verde y luego los caídos en rojo
+    for entry in "${raw_entries[@]}"; do
+        [[ -z "$entry" ]] && continue
+        if [[ "${entry%%|*}" == "1" ]]; then
+            active_entries+=("${entry#*|}")
+        else
+            down_entries+=("${entry#*|}")
+        fi
+    done
+    ordered=("${active_entries[@]}" "${down_entries[@]}")
+
+    if (( ${#ordered[@]} == 0 )); then
+        printf " ${DIM}Sin protocolos activos${W}\n"
+        return
+    fi
+
+    for rest in "${ordered[@]}"; do
+        item_len="${rest%%|*}"
+        item_html="${rest#*|}"
         if (( item_len > max_w )); then
             item_html="${item_html:0:$max_w}"
             item_len="$max_w"
