@@ -190,7 +190,7 @@ dash_render_protocols() {
     raw_entries+=("$(dash_format_protocol SSL "$(dash_unit_file stunnel4 && echo 1)" "$(dash_ssl_ports)" tcp)")
     raw_entries+=("$(dash_format_protocol WS "$(declare -F sp_any_exists >/dev/null && sp_any_exists && echo 1)" "$(dash_ws_ports)" tcp)")
     raw_entries+=("$(dash_format_protocol XRAY "$(declare -F xray_installed >/dev/null && xray_installed && echo 1)" "$(dash_xray_ports)" tcp)")
-    raw_entries+=("$(dash_format_protocol BADVPN "$(declare -F badvpn_units >/dev/null && [[ -n "$(badvpn_units)" ]] && echo 1)" "$(dash_badvpn_ports)" udp)")
+    raw_entries+=("$(dash_format_protocol BADVPN "$(declare -F badvpn_units >/dev/null && [[ -n "$(badvpn_units)" ]] && echo 1)" "$(dash_badvpn_ports)" tcp)")
     raw_entries+=("$(dash_format_protocol HCR "$(declare -F hcr_installed >/dev/null && hcr_installed && echo 1)" "$(dash_hcr_ports)" tcp)")
     raw_entries+=("$(dash_format_protocol BHTTP "$(declare -F bh_installed >/dev/null && bh_installed && [[ -f "$BH_UNIT" ]] && echo 1)" "$(dash_bhttp_ports)" tcp)")
     raw_entries+=("$(dash_format_protocol SLOWDNS "$(declare -F sd_exists >/dev/null && sd_exists && echo 1)" "$(dash_slowdns_ports)" udp)")
