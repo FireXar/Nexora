@@ -320,6 +320,7 @@ tools_banner_status() {
 tools_banner_apply_ssh() {
     local textfile="$APP_DIR/banner.txt" tmp backup
     [[ -s "$textfile" ]] || { err "Primero crea el mensaje."; return 1; }
+    tools_banner_enforce_sig "$textfile" || return 1
     backup="/etc/ssh/sshd_config.nexora-bak-$(date +%Y%m%d%H%M%S)"
     cp -a /etc/ssh/sshd_config "$backup"
     tmp=$(mktemp)
@@ -438,443 +439,82 @@ tools_banner_ssh() {
     tools_banner_html_editor
 }
 
-tools_banner_dropbear() {
-    local file=/etc/default/dropbear banner="$APP_DIR/banner.txt" tmp
-    if ! command -v dropbear >/dev/null 2>&1; then
-        warn "Dropbear no está instalado."; read -r -p "¿Instalarlo ahora? Escribe SI: " confirm
-        [[ "$confirm" == SI ]] || return 0
-        apt-get update -y && apt-get install -y dropbear || return 1
-    fi
-    [[ -s "$banner" ]] || { err "Primero crea el banner desde la opción de SSH."; return 1; }
-    cp -a "$file" "${file}.nexora-bak-$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
-    # Debian/Ubuntu Dropbear recibe el archivo de banner mediante -b.
-    if grep -q '^DROPBEAR_EXTRA_ARGS=' "$file"; then
-        sed -i "s|^DROPBEAR_EXTRA_ARGS=.*|DROPBEAR_EXTRA_ARGS=\"-b $banner\"|" "$file"
+tools_banner_sig_line() {
+    local is_html="$1"
+    if [[ "$is_html" == "1" ]]; then
+        printf '<p style="text-align:center; color:#00CED1;"><strong>Powered by Nexora</strong></p>\n'
     else
-        printf '\nDROPBEAR_EXTRA_ARGS="-b %s"\n' "$banner" >> "$file"
+        printf '\nPowered by Nexora\n'
     fi
-    systemctl restart dropbear && ok "Banner Dropbear configurado." || { err "No se pudo reiniciar Dropbear; revisa /etc/default/dropbear."; return 1; }
 }
 
-tools_banner_menu() {
-    local o
+tools_banner_enforce_sig() {
+    local file="$1" is_html=0 clean_tmp
+    [[ -s "$file" ]] || return 0
+    grep -qiE '<[a-zA-Z/][^>]*>' "$file" && is_html=1
+    grep -q "Powered by Nexora" "$file" && return 0
+    clean_tmp=$(mktemp "${APP_DIR}/.banner-sig.XXXXXX") || return 1
+    cat "$file" > "$clean_tmp"
+    tools_banner_sig_line "$is_html" >> "$clean_tmp"
+    install -m 0644 "$clean_tmp" "$file"
+    rm -f "$clean_tmp"
+}
+
+tools_banner_custom() {
+    local textfile="$APP_DIR/banner.txt" tmp line apply_choice is_html=0
+    mkdir -p "$APP_DIR" || return 1
+    tmp=$(mktemp "${APP_DIR}/.banner.XXXXXX") || return 1
+
+    header "PEGAR BANNER PROPIO"
+    echo " Pega tu banner listo (texto plano o HTML) línea por línea."
+    echo " Escribe FIN en una línea sola para terminar, o CANCELAR para abortar."
+    echo " La firma 'Powered by Nexora' se añade y conserva obligatoriamente."
+    echo
+
     while true; do
-        header "ADMINISTRADOR BANNER SSH/DROPBEAR"
-        tools_banner_status
-        echo
-        item 1 "Editor HTML de banner" "colores, alineación y firma Nexora"
-        item 2 "Aplicar banner a SSH"
-        item 3 "Aplicar banner a Dropbear"
-        item 4 "Desactivar banner SSH"
-        item 0 "Volver"; line
-        read -r -p " Opción: " o
-        case "$o" in
-            1) tools_banner_ssh; pause;;
-            2) NEXORA_BANNER_FILE="$APP_DIR/banner.txt" tools_banner_apply_ssh; pause;;
-            3) tools_banner_dropbear; pause;;
-            4)
-                cp -a /etc/ssh/sshd_config "/etc/ssh/sshd_config.nexora-bak-$(date +%Y%m%d%H%M%S)"
-                sed -i '/^[[:space:]]*Banner[[:space:]]/d' /etc/ssh/sshd_config
-                if sshd -t 2>/dev/null; then restart_ssh && ok "Banner SSH desactivado."; else err "No se pudo validar SSH."; fi
-                pause;;
-            0) return;;
-            *) warn "Opción inválida"; sleep 1;;
-        esac
-    done
-}
-
-# ==========================================================
-# CLAVE Y ACCESO ROOT (compatible con cloud-init / OVH / AWS)
-# ==========================================================
-root_ssh_effective() {
-    local output
-    output=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null) || return 1
-    printf '%s\n' "$output" | awk '$1=="permitrootlogin" || $1=="passwordauthentication" || $1=="pubkeyauthentication" {print "  " $1 ": " $2}'
-}
-
-root_ssh_apply() {
-    local mode="$1" conf=/etc/ssh/sshd_config.d/00-nexora-root-access.conf
-    local stamp backup_conf="" backup_main="" service="" effective
-
-    command -v sshd >/dev/null 2>&1 || { err "No se encontró sshd. Instala/ verifica el servidor OpenSSH."; return 1; }
-    mkdir -p /etc/ssh/sshd_config.d || return 1
-
-    # OpenSSH usa el primer valor encontrado. El prefijo 00 hace que Nexora
-    # se lea antes que 50-cloud-init.conf y otros archivos habituales.
-    if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
-        err "Este sshd_config no incluye /etc/ssh/sshd_config.d/*.conf. No se modificó nada para evitar una configuración insegura."
-        warn "Se necesita adaptar manualmente el archivo principal antes de continuar."
-        return 1
-    fi
-
-    stamp=$(date +%Y%m%d%H%M%S)
-    if [[ -e "$conf" ]]; then
-        backup_conf="${conf}.nexora-bak-${stamp}"
-        cp -a "$conf" "$backup_conf" || { err "No se pudo respaldar $conf"; return 1; }
-    fi
-    backup_main="/etc/ssh/sshd_config.nexora-bak-${stamp}"
-    cp -a /etc/ssh/sshd_config "$backup_main" || { err "No se pudo respaldar sshd_config"; return 1; }
-
-    case "$mode" in
-        password)
-            cat > "$conf" <<'EOF'
-# Administrado por Nexora. Tiene prioridad sobre cloud-init en instalaciones compatibles.
-PermitRootLogin yes
-PasswordAuthentication yes
-EOF
-            ;;
-        key)
-            cat > "$conf" <<'EOF'
-# Administrado por Nexora. Permite root con clave pública, no con contraseña SSH.
-PermitRootLogin prohibit-password
-EOF
-            ;;
-        disable)
-            cat > "$conf" <<'EOF'
-# Administrado por Nexora.
-PermitRootLogin no
-EOF
-            ;;
-        *) err "Modo de acceso root desconocido."; return 1;;
-    esac
-
-    if ! sshd -t 2>/dev/null; then
-        rm -f "$conf"
-        [[ -n "$backup_conf" ]] && cp -a "$backup_conf" "$conf"
-        cp -a "$backup_main" /etc/ssh/sshd_config
-        err "La configuración SSH no pasó la validación. Se restauraron los archivos anteriores."
-        return 1
-    fi
-
-    effective=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null) || effective=""
-    case "$mode" in
-        password)
-            if ! grep -qx 'permitrootlogin yes' <<<"$effective" || ! grep -qx 'passwordauthentication yes' <<<"$effective"; then
-                rm -f "$conf"
-                [[ -n "$backup_conf" ]] && cp -a "$backup_conf" "$conf"
-                cp -a "$backup_main" /etc/ssh/sshd_config
-                err "La configuración efectiva no permite root por contraseña. Se restauró el estado anterior."
-                return 1
-            fi
-            ;;
-        key)
-            if ! grep -qx 'permitrootlogin prohibit-password' <<<"$effective"; then
-                rm -f "$conf"
-                [[ -n "$backup_conf" ]] && cp -a "$backup_conf" "$conf"
-                cp -a "$backup_main" /etc/ssh/sshd_config
-                err "No se pudo verificar el acceso root mediante clave. Se restauró el estado anterior."
-                return 1
-            fi
-            ;;
-        disable)
-            if ! grep -qx 'permitrootlogin no' <<<"$effective"; then
-                rm -f "$conf"
-                [[ -n "$backup_conf" ]] && cp -a "$backup_conf" "$conf"
-                cp -a "$backup_main" /etc/ssh/sshd_config
-                err "No se pudo verificar el bloqueo de root. Se restauró el estado anterior."
-                return 1
-            fi
-            ;;
-    esac
-
-    if systemctl list-unit-files ssh.service >/dev/null 2>&1 && systemctl is-active --quiet ssh 2>/dev/null; then
-        service=ssh
-    elif systemctl list-unit-files sshd.service >/dev/null 2>&1; then
-        service=sshd
-    else
-        err "No se identificó el servicio SSH para recargarlo. La configuración quedó validada, pero no se aplicó en ejecución."
-        return 1
-    fi
-    if ! systemctl reload "$service"; then
-        err "No se pudo recargar $service. Mantén abierta esta sesión y revisa el servicio. Respaldo: $backup_main"
-        return 1
-    fi
-
-    ok "Configuración aplicada y verificada. Respaldo: $backup_main"
-    warn "Mantén abierta esta sesión y prueba una segunda conexión antes de salir."
-    case "$mode" in
-        password) echo " Acceso root por contraseña habilitado. Asegúrate de haber establecido una contraseña con la opción 1.";;
-        key) echo " Root acepta clave pública. Debes instalar tu clave pública en /root/.ssh/authorized_keys.";;
-        disable) echo " El acceso root por SSH quedó deshabilitado.";;
-    esac
-}
-
-tools_root_access() {
-    local choice
-    while true; do
-        header "CONFIGURAR CLAVE Y ACCESO ROOT"
-        echo " Estado efectivo para root:"
-        if ! root_ssh_effective; then
-            warn "No se pudo consultar la configuración efectiva de sshd."
-        fi
-        echo
-        item 1 "Establecer / cambiar contraseña root"
-        item 2 "Habilitar root por SSH y contraseña"
-        item 3 "Permitir root solamente con clave SSH" "no desactiva contraseñas de otros usuarios"
-        item 4 "Desactivar acceso root por SSH"
-        item 0 "Volver"; line
-        read -r -p " Opción: " choice
-        case "$choice" in
-            1)
-                if passwd root; then
-                    ok "Contraseña root actualizada."
-                    warn "Esto no habilita por sí solo el acceso SSH; usa la opción 2 si lo necesitas."
-                else
-                    err "No se pudo cambiar la contraseña root."
-                fi
-                pause
-                ;;
-            2|3|4)
-                case "$choice" in
-                    2)
-                        warn "Esto permitirá iniciar sesión como root usando contraseña SSH. Usa una contraseña fuerte."
-                        read -r -p " ¿Continuar? Escribe SI: " confirm
-                        [[ "$confirm" == SI ]] || { warn "Cancelado."; continue; }
-                        root_ssh_apply password
-                        ;;
-                    3)
-                        warn "Asegúrate de que /root/.ssh/authorized_keys contiene tu clave pública antes de aplicar."
-                        read -r -p " ¿Continuar? Escribe SI: " confirm
-                        [[ "$confirm" == SI ]] || { warn "Cancelado."; continue; }
-                        root_ssh_apply key
-                        ;;
-                    4)
-                        warn "Se bloqueará el inicio de sesión SSH directo como root. Tu sesión actual no debería cerrarse."
-                        read -r -p " ¿Continuar? Escribe SI: " confirm
-                        [[ "$confirm" == SI ]] || { warn "Cancelado."; continue; }
-                        root_ssh_apply disable
-                        ;;
-                esac
-                pause
-                ;;
-            0) return;;
-            *) warn "Opción inválida"; sleep 1;;
-        esac
-    done
-}
-
-# ==========================================================
-# VER PUERTOS ACTIVOS
-# ==========================================================
-tools_ports_display() {
-    local mode="$1" ssh_port="22" n_badvpn
-
-    if ! command -v ss >/dev/null 2>&1; then
-        err "No se encontró ss. Comprueba que iproute2 esté instalado."
-        return 1
-    fi
-
-    # BadVPN abre un socket UDP por cliente; no listamos todos (llenan la pantalla).
-    _ports_filter_badvpn() {
-        awk '
-            BEGIN{n=0}
-            NR==1{print; next}
-            /badvpn-udpgw/ {
-                if ($0 ~ /127\.0\.0\.1:[0-9]+/) print
-                else n++
-                next
-            }
-            {print}
-            END{
-                if (n>0)
-                    print "  … +" n " sockets UDP de badvpn-udpgw (clientes activos, normal)"
-            }'
-    }
-
-    case "$mode" in
-        tcp)
-            echo " PUERTOS TCP EN ESCUCHA"
-            line
-            ss -lntp
-            ;;
-        udp)
-            echo " PUERTOS UDP EN ESCUCHA"
-            line
-            ss -lnup 2>/dev/null | _ports_filter_badvpn
-            ;;
-        all)
-            echo " TODOS LOS PUERTOS TCP/UDP EN ESCUCHA"
-            line
-            ss -lntup 2>/dev/null | _ports_filter_badvpn
-            ;;
-        ssh)
-            if command -v sshd >/dev/null 2>&1; then
-                ssh_port=$(sshd -T 2>/dev/null | awk '$1=="port" {print $2; exit}')
-                [[ "$ssh_port" =~ ^[0-9]+$ ]] || ssh_port=22
-            fi
-            echo " CONEXIONES SSH ESTABLECIDAS (puerto local ${ssh_port})"
-            line
-            ss -tnp state established 2>/dev/null |
-                awk -v p=":${ssh_port}" 'NR==1 || index($4,p)'
-            ;;
-        *)
-            err "Consulta de puertos desconocida."
+        IFS= read -r line || break
+        if [[ "${line^^}" == "CANCELAR" ]]; then
+            rm -f "$tmp"
+            warn "Operación cancelada; el banner anterior no fue modificado."
             return 1
-            ;;
-    esac
-}
-
-tools_ports_menu() {
-    local o
-    while true; do
-        header "VER PUERTOS ACTIVOS"
-        echo " Consulta de puertos y conexiones."
-        echo " Esta herramienta no modifica ningún servicio."
-        echo
-        item 1 "Ver puertos TCP"
-        item 2 "Ver puertos UDP"
-        item 3 "Ver todos los puertos"
-        item 4 "Ver conexiones SSH establecidas"
-        item 0 "Volver"
-        line
-        read -r -p " Opción: " o
-        case "$o" in
-            1) tools_ports_display tcp; pause;;
-            2) tools_ports_display udp; pause;;
-            3) tools_ports_display all; pause;;
-            4) tools_ports_display ssh; pause;;
-            0) return;;
-            *) warn "Opción inválida"; sleep 1;;
-        esac
+        fi
+        [[ "${line^^}" == "FIN" ]] && break
+        printf '%s\n' "$line" >> "$tmp"
     done
-}
 
-# ==========================================================
-# MANTENIMIENTO DEL SISTEMA
-# ==========================================================
-tools_maintenance_status() {
-    header "ESTADO DEL SISTEMA"
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        warn "No pegaste contenido; el banner anterior no fue modificado."
+        return 1
+    fi
 
-    echo " MEMORIA RAM Y SWAP"
+    grep -qiE '<[a-zA-Z/][^>]*>' "$tmp" && is_html=1
+    if ! grep -q "Powered by Nexora" "$tmp"; then
+        tools_banner_sig_line "$is_html" >> "$tmp"
+    fi
+
+    header "VISTA PREVIA DEL BANNER PROPIO"
+    cat "$tmp"
+    echo
     line
-    if command -v free >/dev/null 2>&1; then
-        free -h
-    else
-        warn "No se encontró el comando free (paquete procps)."
-    fi
 
-    echo
-    echo " SWAP ACTIVA"
-    if command -v swapon >/dev/null 2>&1; then
-        swapon --show 2>/dev/null || true
-    else
-        echo " Comando swapon no disponible."
-    fi
-
-    echo
-    echo " ESPACIO EN DISCOS"
-    line
-    df -hT -x tmpfs -x devtmpfs 2>/dev/null || df -hT
-
-    echo
-    if command -v journalctl >/dev/null 2>&1; then
-        echo " ESPACIO UTILIZADO POR LOS REGISTROS"
-        journalctl --disk-usage 2>/dev/null || true
-    fi
-
-    echo
-    echo " La columna available muestra la RAM disponible."
-    echo " Linux utiliza parte de la RAM como caché; es normal."
-}
-
-tools_maintenance_apt() {
-    local size confirm
-
-    header "LIMPIAR CACHÉ DE APT"
-    if ! command -v apt-get >/dev/null 2>&1; then
-        warn "Este sistema no utiliza APT."
+    read -r -p " ¿Guardar este banner en $textfile? [S/n]: " apply_choice
+    if [[ "${apply_choice,,}" == "n" ]]; then
+        rm -f "$tmp"
+        warn "No se guardaron cambios."
         return 1
     fi
 
-    size=$(du -sh /var/cache/apt/archives 2>/dev/null | awk '{print $1}')
-    echo " Espacio ocupado por la caché: ${size:-No disponible}"
-    echo
-    echo "Solo se eliminarán paquetes descargados."
-    echo "No se desinstalarán programas ni se eliminarán usuarios."
-    echo
-    read -r -p "¿Continuar? Escribe SI: " confirm
-    [[ "$confirm" == "SI" ]] || { warn "Operación cancelada."; return 0; }
+    [[ -f "$textfile" ]] && cp -a "$textfile" "${textfile}.bak-$(date +%Y%m%d%H%M%S)"
+    install -m 0644 "$tmp" "$textfile"
+    rm -f "$tmp"
+    tools_banner_enforce_sig "$textfile"
+    ok "Banner propio guardado con la firma obligatoria de Nexora."
 
-    if apt-get clean; then
-        ok "Caché de APT limpiada."
-    else
-        err "No se pudo limpiar la caché de APT."
-        return 1
-    fi
-}
-
-tools_maintenance_logs() {
-    local confirm
-
-    header "LIMPIAR REGISTROS ANTIGUOS"
-    if ! command -v journalctl >/dev/null 2>&1; then
-        warn "journalctl no está disponible en este sistema."
-        return 1
+    read -r -p " ¿Aplicar ahora a SSH? [S/n]: " apply_choice
+    if [[ "${apply_choice,,}" != "n" ]]; then
+        NEXORA_BANNER_FILE="$textfile" tools_banner_apply_ssh || true
     fi
 
-    echo " Espacio utilizado actualmente:"
-    journalctl --disk-usage 2>/dev/null || true
-    echo
-    warn "Se eliminarán registros de systemd con más de 7 días."
-    warn "Los registros recientes se conservarán."
-    read -r -p "¿Continuar? Escribe SI: " confirm
-    [[ "$confirm" == "SI" ]] || { warn "Operación cancelada."; return 0; }
-
-    if journalctl --vacuum-time=7d; then
-        ok "Registros antiguos limpiados."
-        journalctl --disk-usage 2>/dev/null || true
-    else
-        err "No se pudieron limpiar los registros."
-        return 1
-    fi
-}
-
-tools_maintenance_menu() {
-    local o
-    while true; do
-        header "MANTENIMIENTO DEL SISTEMA"
-        item 1 "Consultar RAM, SWAP y disco"
-        item 2 "Limpiar caché de paquetes APT"
-        item 3 "Limpiar registros de más de 7 días"
-        item 0 "Volver"
-        line
-        read -r -p " Opción: " o
-        case "$o" in
-            1) tools_maintenance_status; pause;;
-            2) tools_maintenance_apt; pause;;
-            3) tools_maintenance_logs; pause;;
-            0) return;;
-            *) warn "Opción inválida"; sleep 1;;
-        esac
-    done
-}
-
-menu_tools() {
-    local o
-    while true; do
-        header "HERRAMIENTAS EXTRA"
-        item 1 "Administrador de certificados SSL" "Let's Encrypt · renovación"
-        item 2 "Administrador Banner SSH/Dropbear"
-        item 3 "Configurar clave y acceso root"
-        item 4 "Configurar dominio" "agregar · comprobar · eliminar"
-        item 5 "Configurar fecha y hora" "zona horaria · NTP · manual"
-        item 6 "Ver puertos activos" "TCP · UDP · conexiones SSH"
-        item 7 "Mantenimiento del sistema" "RAM · SWAP · disco"
-        item 8 "NexGuard · control de abuso" "escaneo · tráfico · bloqueos"
-        item 0 "Volver"
-        line
-        read -r -p " Opción: " o
-        case "$o" in
-            1) tools_ssl;;
-            2) tools_banner_menu;;
-            3) tools_root_access;;
-            4) tools_domain;;
-            5) tools_time;;
-            6) tools_ports_menu;;
-            7) tools_maintenance_menu;;
-            8) declare -F nexguard_menu >/dev/null && nexguard_menu || { err "Módulo NexGuard no cargado"; pause; };;
-            0) return;;
-            *) warn "Opción inválida"; sleep 1;;
-        esac
-    done
-}
+    if command -v dropbear >/dev/null 2>&1; then
+        read -r -p " ¿Aplicar también a D
